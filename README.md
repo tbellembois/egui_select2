@@ -30,7 +30,8 @@ struct MyApp {
 }
 ```
 
-Define your load_suggestions function.
+Define your load_suggestions function. Loaders must publish suggestions to the shared
+suggestions value before returning; do not return while background work is still pending.
 
 ```
 fn my_load_suggestions(suggestions: SharedSelect2Items, limit: usize, offset: usize, query: &str) {
@@ -59,14 +60,13 @@ impl Default for MyApp {
 }
 ```
 
-Use the select in your UI.
-Don't forget to call `check_loading` before `ui`.
+Use the select in your UI. `EguiSelect2::ui` automatically handles loading checks,
+input debounce, and repaint scheduling. No manual loading checks or unconditional
+repaint requests are needed.
 
 ```
 impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // required
-        self.my_select.check_loading();
         self.my_select.ui(ui);
     }
 }

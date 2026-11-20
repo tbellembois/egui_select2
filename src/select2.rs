@@ -6,7 +6,8 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use std::{
     iter::FromIterator,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
+    time::Duration,
 };
 
 const DEFAULT_CLOSE_ON_SELECT: bool = true;
@@ -178,17 +179,16 @@ impl FromIterator<SelectItem> for SelectItems {
 /// }
 ///
 /// // Use the select in your UI.
-/// // Don't forget to call `check_loading` before `ui`.
+/// // Loading and repaint scheduling are managed by the widget.
 /// impl eframe::App for MyApp {
 ///     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-///         // required
-///         self.my_select.check_loading();
 ///         self.my_select.ui(ui);
 ///     }
 /// }
 /// ```
 pub struct EguiSelect2 {
-    /// The function to load suggestions.
+    /// The function to load suggestions. Publish results before returning so the
+    /// widget can wake egui when loading finishes.
     pub load_suggestions: LoadSuggestionsFn,
 
     /// The function to format a suggestion in the dropdown.
@@ -238,6 +238,8 @@ pub struct EguiSelect2 {
     id: String,
     /// The rectangle of the input field.
     input_rect: egui::Rect,
+    /// Retained so legacy calls to `check_loading` can also wake the owning UI.
+    repaint_context: Option<egui::Context>,
 }
 
 impl Default for EguiSelect2 {
@@ -282,6 +284,7 @@ impl Default for EguiSelect2 {
             last_edit_time: 0.0,
             autocomplete_triggered_for: String::default(),
             validation_error: None,
+            repaint_context: None,
         }
     }
 }
@@ -336,8 +339,8 @@ impl EguiSelect2 {
     }
 
     /// Checks if the widget is loading suggestions and loads them if necessary.
-    /// This method must be called outside the `ui` method of the widget.
-    /// See examples for usage.
+    ///
+    /// Called automatically by [`Self::ui`]; manual calls are no longer required.
     pub fn check_loading(&mut self) {
         if self.request_loading && !self.is_loading {
             let cloned_load_fn = Arc::clone(&self.load_suggestions);
@@ -345,15 +348,25 @@ impl EguiSelect2 {
             let limit = self.configuration.maximum_suggestions_number;
             let offset = self.offset;
             let query = self.input.clone();
+            let repaint_context = self.repaint_context.clone();
 
             log::debug!("spawning load_suggestions");
 
             // Trigger the load.
             crate::spawn::spawn(move || {
                 (cloned_load_fn)(&cloned_new_suggestions, limit, offset, &query);
+                // Completion must wake an idle application; otherwise results would
+                // remain pending until the next unrelated input event.
+                if let Some(ctx) = repaint_context {
+                    ctx.request_repaint();
+                }
             });
 
             self.is_loading = true;
+            if let Some(ctx) = &self.repaint_context {
+                // One follow-up frame displays loading state, including for pagination.
+                ctx.request_repaint();
+            }
         }
 
         if self.request_loading {
@@ -363,6 +376,14 @@ impl EguiSelect2 {
             // suggestions.lock();
             let mut locked_suggestions = match self.suggestions.try_lock() {
                 Ok(locked_suggestions) => locked_suggestions,
+                Err(TryLockError::WouldBlock) => {
+                    // A completion wakeup may coincide with a consumer holding the
+                    // public suggestions lock. Retry rather than losing that wakeup.
+                    if let Some(ctx) = &self.repaint_context {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                    return;
+                }
                 Err(e) => {
                     log::error!("locked_suggestions lock error: {e}");
                     return;
@@ -370,6 +391,12 @@ impl EguiSelect2 {
             };
             let mut locked_new_suggestions = match self.pending_suggestions.try_lock() {
                 Ok(locked_new_suggestions) => locked_new_suggestions,
+                Err(TryLockError::WouldBlock) => {
+                    if let Some(ctx) = &self.repaint_context {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                    return;
+                }
                 Err(e) => {
                     log::error!("locked_new_suggestions lock error: {e}");
                     return;
@@ -518,20 +545,23 @@ impl EguiSelect2 {
         // Debounce delay (seconds).
         let delay = 0.4;
 
-        // Check if enough time passed since last edit.
-        let now = ui.input(|i| i.time);
-        let debounce_delay_passed =
-            (now - self.last_edit_time) > delay && self.input != self.autocomplete_triggered_for;
-
-        // Trigger autocomplete after delay.
-        if debounce_delay_passed
+        if self.input != self.autocomplete_triggered_for
             && !self.request_loading
-            && (self.configuration.minimum_input_length <= self.input.len())
+            && self.configuration.minimum_input_length <= self.input.len()
         {
-            self.close_suggestions();
-            self.autocomplete_triggered_for = self.input.clone();
-            self.offset = 0;
-            self.request_loading = true;
+            let now = ui.input(|i| i.time);
+            let remaining = delay - (now - self.last_edit_time);
+            if remaining <= 0.0 {
+                self.close_suggestions();
+                self.autocomplete_triggered_for = self.input.clone();
+                self.offset = 0;
+                self.request_loading = true;
+            } else {
+                // Arrange the debounce frame instead of relying on continuous app
+                // repainting. Subsequent edits schedule their own updated deadline.
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64(remaining));
+            }
         }
 
         // Trigger autocomplete on first click when input is empty.
@@ -723,14 +753,19 @@ impl EguiSelect2 {
         response
     }
 
+    /// Renders the widget and manages debounced loading and repaint scheduling.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        self.repaint_context = Some(ui.ctx().clone());
         let response = ui.vertical(|ui| {
             // Disable the complete child scope, including selected-item removal and
             // Clear all, without disabling controls that follow this widget.
             if self.configuration.disabled {
                 ui.disable();
             }
-            if !ui.is_enabled() {
+            if ui.is_enabled() {
+                // Apply completed results before rendering so focus can reopen the popup.
+                self.check_loading();
+            } else {
                 // Also respect a disabled parent and dismiss a previously open popup.
                 // Retain input and suggestions so disabling does not discard user data.
                 self.open = false;
@@ -783,6 +818,12 @@ impl EguiSelect2 {
                     }
                 }
             });
+
+            // Start requests created by input or Load more in this very frame; an
+            // idle application must not need another event just to launch the loader.
+            if ui.is_enabled() {
+                self.check_loading();
+            }
         });
 
         response.response
@@ -1079,28 +1120,178 @@ mod tests {
         events: Vec<egui::Event>,
         parent_disabled: bool,
     ) -> egui::FullOutput {
-        let mut output = ctx.run_ui(
+        render_frame_with_input(
+            ctx,
+            widget,
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
                 events,
                 ..Default::default()
             },
-            |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.add_enabled_ui(!parent_disabled, |ui| {
-                        let response = widget.ui(ui);
-                        assert_eq!(
-                            response.enabled(),
-                            !parent_disabled && !widget.configuration.disabled
-                        );
-                    });
-                    assert!(ui.button("Unrelated control").enabled());
+            parent_disabled,
+        )
+    }
+
+    fn render_frame_with_input(
+        ctx: &egui::Context,
+        widget: &mut EguiSelect2,
+        mut input: egui::RawInput,
+        parent_disabled: bool,
+    ) -> egui::FullOutput {
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.add_enabled_ui(!parent_disabled, |ui| {
+                    let response = widget.ui(ui);
+                    assert_eq!(
+                        response.enabled(),
+                        !parent_disabled && !widget.configuration.disabled
+                    );
                 });
-            },
-        );
+                assert!(ui.button("Unrelated control").enabled());
+            });
+        });
         // Headless tests inspect shapes without uploading textures to a renderer.
         output.textures_delta.clear();
         output
+    }
+
+    fn render_at(ctx: &egui::Context, widget: &mut EguiSelect2, time: f64) -> egui::FullOutput {
+        render_frame_with_input(
+            ctx,
+            widget,
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn debounce_schedules_a_frame_and_starts_loading_at_the_deadline() {
+        let ctx = egui::Context::default();
+        let mut widget = widget(false, true);
+        widget.open = false;
+        widget.autocomplete_triggered_for = widget.input.clone();
+        let (requests, received) = std::sync::mpsc::channel();
+        widget.load_suggestions = Arc::new(move |suggestions, limit, offset, query| {
+            *suggestions.lock().unwrap() = Some(SelectItems::default());
+            requests.send((limit, offset, query.to_owned())).unwrap();
+        });
+
+        // Let egui's initial layout repaints settle before measuring our debounce.
+        for _ in 0..5 {
+            let _ = render_at(&ctx, &mut widget, 0.0);
+        }
+        widget.input = "Edited".to_owned();
+        widget.last_edit_time = 0.0;
+        let output = render_at(&ctx, &mut widget, 0.1);
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay > Duration::ZERO);
+        assert!(delay <= Duration::from_millis(301));
+        assert!(!widget.request_loading);
+        assert!(received.try_recv().is_err());
+
+        // A later edit must postpone loading, even if the old deadline still
+        // causes a frame: repaint requests cannot cancel an earlier wakeup.
+        widget.input = "Updated".to_owned();
+        widget.last_edit_time = 0.25;
+        let _ = render_at(&ctx, &mut widget, 0.25);
+        let _ = render_at(&ctx, &mut widget, 0.4);
+        assert!(!widget.request_loading);
+        assert!(received.try_recv().is_err());
+
+        // Merely rendering the new deadline frame must launch the loader; no manual
+        // check_loading call or additional pointer/keyboard event is necessary.
+        let _ = render_at(&ctx, &mut widget, 0.65);
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (
+                widget.configuration.maximum_suggestions_number,
+                0,
+                "Updated".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn loader_completion_wakes_idle_ui_and_results_are_applied_automatically() {
+        let ctx = egui::Context::default();
+        let mut widget = widget(false, true);
+        widget.open = false;
+        widget.autocomplete_triggered_for = widget.input.clone();
+        widget.request_loading = true;
+        let (finish, wait_for_finish) = std::sync::mpsc::channel();
+        let wait_for_finish = Arc::new(Mutex::new(wait_for_finish));
+        widget.load_suggestions = Arc::new(move |suggestions, _, _, _| {
+            wait_for_finish
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            *suggestions.lock().unwrap() = Some(SelectItems {
+                items: vec![item(Some(3), "Loaded")],
+                total: 1,
+            });
+        });
+
+        // Hold the worker until all startup and loading-state repaints settle.
+        for _ in 0..5 {
+            let _ = render_at(&ctx, &mut widget, 0.0);
+        }
+        let (wakeups, received) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| {
+            let _ = wakeups.send(info.delay);
+        });
+        finish.send(()).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Duration::ZERO
+        );
+
+        let _ = render_at(&ctx, &mut widget, 0.1);
+        assert!(!widget.is_loading);
+        assert!(!widget.request_loading);
+        assert_eq!(
+            widget.suggestions.lock().unwrap().as_ref().unwrap().items,
+            vec![item(Some(3), "Loaded")]
+        );
+
+        for _ in 0..5 {
+            let _ = render_at(&ctx, &mut widget, 0.2);
+        }
+        let output = render_at(&ctx, &mut widget, 0.3);
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn completion_retries_when_the_suggestions_lock_is_busy() {
+        let ctx = egui::Context::default();
+        let mut widget = widget(false, true);
+        widget.open = false;
+        widget.autocomplete_triggered_for = widget.input.clone();
+        for _ in 0..5 {
+            let _ = render_at(&ctx, &mut widget, 0.0);
+        }
+        widget.request_loading = true;
+        widget.is_loading = true;
+        *widget.pending_suggestions.lock().unwrap() = Some(SelectItems::default());
+        let suggestions = Arc::clone(&widget.suggestions);
+        let locked = suggestions.lock().unwrap();
+        let output = render_at(&ctx, &mut widget, 0.1);
+        assert!(widget.is_loading);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(16)
+        );
+
+        drop(locked);
+        let _ = render_at(&ctx, &mut widget, 0.2);
+        assert!(!widget.is_loading);
+        assert!(!widget.request_loading);
     }
 
     #[test]

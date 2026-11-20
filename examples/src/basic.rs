@@ -53,7 +53,6 @@ impl eframe::App for MyApp {
         // });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            self.my_select.check_loading();
             self.my_select.ui(ui);
 
             let locked_suggestions = self.my_select.suggestions.lock().unwrap();
@@ -71,9 +70,6 @@ impl eframe::App for MyApp {
                 ui.label(format!("Selected: {:?} {}", item.id, item.label.clone()));
             });
         });
-
-        let ctx = ui.ctx();
-        ctx.request_repaint();
     }
 }
 

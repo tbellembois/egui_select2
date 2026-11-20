@@ -62,18 +62,13 @@ impl eframe::App for MyApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical(|ui| {
-                self.my_select1.check_loading();
                 self.my_select1.ui(ui);
 
                 ui.separator();
 
-                self.my_select2.check_loading();
                 self.my_select2.ui(ui);
             });
         });
-
-        let ctx = ui.ctx();
-        ctx.request_repaint();
     }
 }
 
