@@ -561,15 +561,7 @@ impl EguiSelect2 {
                     self.move_up();
                 }
                 if i.key_pressed(egui::Key::Enter) {
-                    let cloned_suggestions = Arc::clone(&self.suggestions);
-                    let Ok(locked_suggestions) = cloned_suggestions.try_lock() else {
-                        log::error!("locked_suggestions lock error");
-                        return;
-                    };
-
-                    if let Some(suggestions) = locked_suggestions.as_ref() {
-                        self.select_highlighted(suggestions);
-                    }
+                    self.select_highlighted();
                 }
                 if i.key_pressed(egui::Key::Escape) {
                     self.close_suggestions();
@@ -600,7 +592,8 @@ impl EguiSelect2 {
         let mut response: Option<egui::Response> = None;
 
         if self.open && self.validation_error.is_none() {
-            let mut is_clicked = false;
+            let mut clicked_item = None;
+            let mut add_new_requested = false;
 
             let popup_response =
                 egui::Area::new(egui::Id::unique(format!("popup_area_{}", self.id)))
@@ -678,8 +671,7 @@ impl EguiSelect2 {
                                         });
 
                                     if let Some(i) = clicked_index {
-                                        self.select_index(i, suggestions);
-                                        is_clicked = true;
+                                        clicked_item = suggestions.items.get(i).cloned();
                                     }
                                 } else {
                                     ui.label(&self.translations.no_results);
@@ -705,7 +697,7 @@ impl EguiSelect2 {
                                             ))
                                             .clicked()
                                         {
-                                            self.add_new();
+                                            add_new_requested = true;
                                         }
                                     });
                                 }
@@ -714,12 +706,11 @@ impl EguiSelect2 {
 
             response = Some(popup_response.response);
 
-            if is_clicked {
-                // Clear the input and close the suggestions if close_on_select is enabled.
-                self.input.clear();
-                if self.configuration.close_on_select {
-                    self.close_suggestions();
-                }
+            // Selection cleanup may lock suggestions, so apply it after rendering releases the lock.
+            if let Some(item) = clicked_item {
+                self.select_item(item);
+            } else if add_new_requested {
+                self.add_new();
             }
         }
 
@@ -825,34 +816,60 @@ impl EguiSelect2 {
     }
 
     // Select the highlighted suggestion.
-    fn select_highlighted(&mut self, suggestions: &SelectItems) {
+    fn select_highlighted(&mut self) {
         if let Some(i) = self.highlighted {
-            // An item is highlighted, select it.
-            self.select_index(i, suggestions);
-        } else if !self.input.is_empty() {
+            // Clone only the chosen item so cleanup can acquire the suggestions lock again.
+            let item = {
+                let Ok(suggestions) = self.suggestions.try_lock() else {
+                    log::error!("locked_suggestions lock error");
+                    return;
+                };
+                suggestions
+                    .as_ref()
+                    .and_then(|suggestions| suggestions.items.get(i))
+                    .cloned()
+            };
+
+            if let Some(item) = item {
+                self.select_item(item);
+            }
+        } else {
             self.add_new();
         }
     }
 
-    // Add select_item at index i to the selected items if not already selected.
-    fn select_index(&mut self, i: usize, suggestions: &SelectItems) {
-        if let Some(select_item) = suggestions.items.get(i).cloned()
-            && !self
-                .selected
-                .iter()
-                .any(|s| s.id == select_item.id && s.label == select_item.label)
-        {
-            if self.configuration.multiple {
-                self.selected.push(select_item);
-            } else {
+    // Both pointer and keyboard actions reach this helper after custom-item validation.
+    fn select_item(&mut self, item: SelectItem) {
+        // Custom items have no ID: preserve label-based deduplication, including against
+        // existing selections. Suggestions retain their ID-and-label matching behavior.
+        let already_selected = self.selected.iter().any(|selected| {
+            selected.label == item.label && (item.id.is_none() || selected.id == item.id)
+        });
+        if !already_selected {
+            if !self.configuration.multiple {
                 self.selected.clear();
-                self.selected.push(select_item);
             }
+            self.selected.push(item);
+        }
+
+        // Selecting an already-selected item still completes the interaction, so cleanup
+        // must also run when deduplication leaves the selected values unchanged.
+        self.input.clear();
+        self.validation_error = None;
+        self.highlighted = None;
+        if self.configuration.close_on_select {
+            self.close_suggestions();
         }
     }
 
     // Add a new custom item to the selected items.
     fn add_new(&mut self) {
+        // Enforce creation restrictions here, not just on the dropdown's Add link:
+        // Enter can reach this method without interacting with that link.
+        if self.configuration.read_only || self.input.is_empty() {
+            return;
+        }
+
         let label = if let Some(validator) = &self.validate_new_item {
             match validator(&self.input) {
                 Ok(validated) => validated,
@@ -865,13 +882,196 @@ impl EguiSelect2 {
             self.input.clone()
         };
 
-        let new_item = SelectItem { id: None, label };
+        self.select_item(SelectItem { id: None, label });
+    }
+}
 
-        if !self.selected.iter().any(|x| x.label == new_item.label) {
-            self.selected.push(new_item);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: Option<u64>, label: &str) -> SelectItem {
+        SelectItem {
+            id,
+            label: label.to_owned(),
         }
+    }
 
-        self.input.clear();
-        self.close_suggestions();
+    fn widget(multiple: bool, close_on_select: bool) -> EguiSelect2 {
+        let mut widget = EguiSelect2::default();
+        widget.configuration.multiple = multiple;
+        widget.configuration.close_on_select = close_on_select;
+        widget.configuration.read_only = false;
+        widget.selected = vec![item(Some(1), "Selected")];
+        widget.input = "Query".to_owned();
+        widget.open = true;
+        *widget.suggestions.lock().unwrap() = Some(SelectItems {
+            items: vec![item(Some(2), "Suggestion")],
+            total: 1,
+        });
+        widget
+    }
+
+    // Keeping the popup open must retain its suggestions for the next selection;
+    // closing it must clear them without a failed attempt to reacquire its lock.
+    fn assert_cleanup(widget: &EguiSelect2, close_on_select: bool) {
+        assert_eq!(widget.input, "");
+        assert!(widget.validation_error.is_none());
+        assert!(widget.highlighted.is_none());
+        assert_eq!(widget.open, !close_on_select);
+        assert_eq!(
+            widget.suggestions.lock().unwrap().is_none(),
+            close_on_select
+        );
+    }
+
+    #[test]
+    fn existing_selection_paths_share_rules_and_cleanup() {
+        // Exercise the pointer-selection helper and keyboard path under every
+        // combination of selection cardinality and popup-closing policy.
+        for multiple in [false, true] {
+            for close_on_select in [false, true] {
+                for keyboard in [false, true] {
+                    let mut widget = widget(multiple, close_on_select);
+                    widget.configuration.read_only = true;
+                    widget.highlighted = Some(0);
+
+                    if keyboard {
+                        widget.select_highlighted();
+                    } else {
+                        widget.select_item(item(Some(2), "Suggestion"));
+                    }
+
+                    let mut expected = Vec::new();
+                    if multiple {
+                        expected.push(item(Some(1), "Selected"));
+                    }
+                    expected.push(item(Some(2), "Suggestion"));
+                    assert_eq!(widget.selected, expected);
+                    assert_cleanup(&widget, close_on_select);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_selection_paths_share_rules_and_cleanup() {
+        for multiple in [false, true] {
+            for close_on_select in [false, true] {
+                for keyboard in [false, true] {
+                    let mut widget = widget(multiple, close_on_select);
+
+                    if keyboard {
+                        widget.select_highlighted();
+                    } else {
+                        widget.add_new();
+                    }
+
+                    let mut expected = Vec::new();
+                    if multiple {
+                        expected.push(item(Some(1), "Selected"));
+                    }
+                    expected.push(item(None, "Query"));
+                    assert_eq!(widget.selected, expected);
+                    assert_cleanup(&widget, close_on_select);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_prevents_custom_selection() {
+        for keyboard in [false, true] {
+            let mut widget = widget(false, true);
+            widget.configuration.read_only = true;
+
+            if keyboard {
+                widget.select_highlighted();
+            } else {
+                widget.add_new();
+            }
+
+            assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+            assert_eq!(widget.input, "Query");
+            assert!(widget.open);
+            assert!(widget.suggestions.lock().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn empty_input_does_not_create_custom_item() {
+        let mut widget = widget(false, true);
+        widget.input.clear();
+        widget.select_highlighted();
+
+        assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+        assert!(widget.open);
+    }
+
+    #[test]
+    fn custom_selection_works_without_loaded_suggestions() {
+        let mut widget = widget(false, true);
+        *widget.suggestions.lock().unwrap() = None;
+        widget.select_highlighted();
+
+        assert_eq!(widget.selected, vec![item(None, "Query")]);
+        assert_cleanup(&widget, true);
+    }
+
+    #[test]
+    fn invalid_highlight_does_not_create_custom_item() {
+        let mut widget = widget(false, true);
+        widget.highlighted = Some(10);
+        widget.select_highlighted();
+
+        assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+        assert_eq!(widget.input, "Query");
+        assert!(widget.open);
+    }
+
+    #[test]
+    fn validation_failure_preserves_selection_and_input() {
+        let mut widget = widget(false, true);
+        widget.validate_new_item = Some(Arc::new(|_| Err("Invalid input".to_owned())));
+        widget.select_highlighted();
+
+        assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+        assert_eq!(widget.input, "Query");
+        assert_eq!(widget.validation_error.as_deref(), Some("Invalid input"));
+        assert!(widget.open);
+        assert!(widget.suggestions.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn custom_selection_uses_validated_label() {
+        let mut widget = widget(false, false);
+        widget.input = " Query ".to_owned();
+        widget.validate_new_item = Some(Arc::new(|input| Ok(input.trim().to_owned())));
+        widget.validation_error = Some("Previous error".to_owned());
+        widget.add_new();
+
+        assert_eq!(widget.selected, vec![item(None, "Query")]);
+        assert_cleanup(&widget, false);
+    }
+
+    #[test]
+    fn duplicate_selections_still_apply_cleanup() {
+        for multiple in [false, true] {
+            for close_on_select in [false, true] {
+                for custom in [false, true] {
+                    let mut widget = widget(multiple, close_on_select);
+
+                    if custom {
+                        widget.input = "Selected".to_owned();
+                        widget.add_new();
+                    } else {
+                        widget.select_item(item(Some(1), "Selected"));
+                    }
+
+                    assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+                    assert_cleanup(&widget, close_on_select);
+                }
+            }
+        }
     }
 }
