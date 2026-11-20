@@ -42,7 +42,7 @@ pub struct Configuration {
     pub maximum_suggestions_number: usize,
     /// Whether to close the widget when a suggestion is selected.
     pub close_on_select: bool,
-    /// Whether the widget is disabled.
+    /// Whether user interaction with the entire widget is disabled.
     pub disabled: bool,
     /// Whether the widget supports multiple selections.
     pub multiple: bool,
@@ -486,16 +486,17 @@ impl EguiSelect2 {
             .hint_text(&hint_text)
             .min_size(self.configuration.min_size);
 
-        // Manage input widget state based on disabled state.
-        let input_resp = if self.configuration.disabled {
-            ui.add_enabled(false, input_widget)
-        } else {
-            ui.add(input_widget)
-        };
+        let input_resp = ui.add(input_widget);
 
         // Show validation error, if any.
         if let Some(err) = &self.validation_error {
             ui.colored_label(egui::Color32::RED, err);
+        }
+
+        // Disabled egui controls ignore input, but our debounce and focus logic must
+        // also stop so it cannot request suggestions or reopen the popup.
+        if !ui.is_enabled() {
+            return input_resp;
         }
 
         // Set last edit time on input change and validate input.
@@ -552,7 +553,8 @@ impl EguiSelect2 {
 
     // Render keyboard actions for the widget.
     fn render_keyboard_actions(&mut self, ui: &mut egui::Ui) {
-        if self.open {
+        // Raw input events remain visible even inside a disabled egui scope.
+        if ui.is_enabled() && self.open {
             ui.input(|i| {
                 if i.key_pressed(egui::Key::ArrowDown) {
                     self.move_down();
@@ -576,6 +578,10 @@ impl EguiSelect2 {
         ui: &mut egui::Ui,
         suggestions: &SharedSelect2Items,
     ) -> Option<egui::Response> {
+        if !ui.is_enabled() {
+            return None;
+        }
+
         // Styles.
         let visuals = ui.visuals();
         let style = ui.style();
@@ -719,6 +725,18 @@ impl EguiSelect2 {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> egui::Response {
         let response = ui.vertical(|ui| {
+            // Disable the complete child scope, including selected-item removal and
+            // Clear all, without disabling controls that follow this widget.
+            if self.configuration.disabled {
+                ui.disable();
+            }
+            if !ui.is_enabled() {
+                // Also respect a disabled parent and dismiss a previously open popup.
+                // Retain input and suggestions so disabling does not discard user data.
+                self.open = false;
+                self.highlighted = None;
+            }
+
             let cloned_suggestions = Arc::clone(&self.suggestions);
 
             // Main frame.
@@ -1052,6 +1070,127 @@ mod tests {
 
         assert_eq!(widget.selected, vec![item(None, "Query")]);
         assert_cleanup(&widget, false);
+    }
+
+    // Run real egui frames to cover disabled controls as well as our raw-input handlers.
+    fn render_frame(
+        ctx: &egui::Context,
+        widget: &mut EguiSelect2,
+        events: Vec<egui::Event>,
+        parent_disabled: bool,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.add_enabled_ui(!parent_disabled, |ui| {
+                        let response = widget.ui(ui);
+                        assert_eq!(
+                            response.enabled(),
+                            !parent_disabled && !widget.configuration.disabled
+                        );
+                    });
+                    assert!(ui.button("Unrelated control").enabled());
+                });
+            },
+        );
+        // Headless tests inspect shapes without uploading textures to a renderer.
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn disabled_widget_suppresses_keyboard_popup_and_autocomplete() {
+        for parent_disabled in [false, true] {
+            let ctx = egui::Context::default();
+            let mut widget = widget(true, false);
+            widget.configuration.disabled = !parent_disabled;
+            widget.highlighted = Some(0);
+            widget.last_edit_time = -10.0;
+            widget.format_suggestion =
+                Box::new(|_, _, _| panic!("Disabled widgets must not render suggestions"));
+
+            let events = [egui::Key::ArrowDown, egui::Key::Enter]
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .chain([egui::Event::Text("Changed".to_owned())])
+                .collect();
+            let _ = render_frame(&ctx, &mut widget, events, parent_disabled);
+
+            assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+            assert_eq!(widget.input, "Query");
+            assert!(!widget.open);
+            assert!(widget.highlighted.is_none());
+            assert!(!widget.request_loading);
+            assert!(widget.suggestions.lock().unwrap().is_some());
+        }
+    }
+
+    fn text_center(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_center(shape, label)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn disabled_selection_controls_ignore_clicks_and_work_when_reenabled() {
+        for label in ["Selected", "Clear all"] {
+            let ctx = egui::Context::default();
+            let mut widget = widget(true, false);
+            widget.configuration.disabled = true;
+            widget.autocomplete_triggered_for = widget.input.clone();
+
+            // The first frame establishes the input width used by selected-item labels.
+            let _ = render_frame(&ctx, &mut widget, Vec::new(), false);
+            let output = render_frame(&ctx, &mut widget, Vec::new(), false);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| text_center(&shape.shape, label))
+                .expect("Selection control should be visible even when disabled");
+
+            // Click the same control before and after enabling. The enabled case also
+            // verifies that the pointer events actually target an interactive control.
+            for disabled in [true, false] {
+                widget.configuration.disabled = disabled;
+                let _ = render_frame(&ctx, &mut widget, Vec::new(), false);
+                for pressed in [true, false] {
+                    let _ = render_frame(
+                        &ctx,
+                        &mut widget,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        false,
+                    );
+                }
+                if disabled {
+                    assert_eq!(widget.selected, vec![item(Some(1), "Selected")]);
+                } else {
+                    assert_eq!(widget.selected, Vec::<SelectItem>::new());
+                }
+            }
+        }
     }
 
     #[test]
