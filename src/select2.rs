@@ -437,7 +437,7 @@ impl EguiSelect2 {
     }
 
     // Render the selected items as clickable labels.
-    fn render_selected_items(&mut self, ui: &mut egui::Ui) {
+    fn render_selected_items(&mut self, ui: &mut egui::Ui, min_size: egui::Vec2) {
         let default_text_color = ui.style().visuals.text_color();
 
         if !self.selected.is_empty() {
@@ -471,9 +471,7 @@ impl EguiSelect2 {
                     };
 
                     // 3. Pass the Job directly to Button::new
-                    let button = Button::new(job)
-                        .truncate()
-                        .min_size(self.configuration.min_size);
+                    let button = Button::new(job).truncate().min_size(min_size);
 
                     // 4. Add with fixed size
                     let response = ui
@@ -499,7 +497,7 @@ impl EguiSelect2 {
     }
 
     // Render the input text field.
-    fn render_input(&mut self, ui: &mut egui::Ui) -> egui::Response {
+    fn render_input(&mut self, ui: &mut egui::Ui, min_size: egui::Vec2) -> egui::Response {
         let hint_text = if self.configuration.multiple {
             format!(
                 "{} [ {} ]",
@@ -511,7 +509,7 @@ impl EguiSelect2 {
 
         let input_widget = egui::TextEdit::singleline(&mut self.input)
             .hint_text(&hint_text)
-            .min_size(self.configuration.min_size);
+            .min_size(min_size);
 
         let input_resp = ui.add(input_widget);
 
@@ -786,10 +784,18 @@ impl EguiSelect2 {
             }
 
             frame.show(ui, |ui| {
+                // The border frame, when shown, takes room around the content:
+                // keep the minimum width within the space left inside it, or
+                // the widget grows every frame when its parent is sized from
+                // the previous frame (e.g. an `egui::Grid` column).
+                let min_size = egui::vec2(
+                    self.configuration.min_size.x.min(ui.available_width()),
+                    self.configuration.min_size.y,
+                );
                 // Render selected items.
-                self.render_selected_items(ui);
+                self.render_selected_items(ui, min_size);
                 // Render input.
-                let input_response = self.render_input(ui);
+                let input_response = self.render_input(ui, min_size);
                 // Render keyboard actions.
                 self.render_keyboard_actions(ui);
                 // Render dropdown.
