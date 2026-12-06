@@ -817,11 +817,20 @@ impl EguiSelect2 {
                 // Close on pointer outside input or dropdown.
                 if self.open {
                     if let Some(dropdown_response) = maybe_dropdown_response {
+                        // egui hit-tests an area at its position before it is
+                        // moved to fit the screen: near the bottom of the window,
+                        // `contains_pointer` misses the moved dropdown, which
+                        // then closed before its items got the click. Look at
+                        // the layer under the pointer instead.
+                        let pointer_on_dropdown =
+                            ui.ctx().pointer_interact_pos().is_some_and(|pos| {
+                                ui.ctx().layer_id_at(pos) == Some(dropdown_response.layer_id)
+                            });
                         if ui
                             .ctx()
                             .input(|i| i.pointer.button_down(egui::PointerButton::Primary))
                             && !input_response.contains_pointer()
-                            && !dropdown_response.contains_pointer()
+                            && !pointer_on_dropdown
                         {
                             self.open = false;
                         }
