@@ -33,6 +33,7 @@ pub type SharedSelect2Items = Arc<Mutex<Option<SelectItems>>>;
 pub type LoadSuggestionsFn = Arc<dyn Fn(&SharedSelect2Items, usize, usize, &str) + Send + Sync>;
 pub type FormatSuggestionFn =
     Box<dyn Fn(&mut Ui, bool, &SelectItem) -> egui::Response + Send + Sync>;
+pub type FormatErrorFn = Box<dyn Fn(&mut Ui, &str) -> egui::Response + Send + Sync>;
 pub type ValidateNewItemFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 /// Widget configuration.
@@ -194,6 +195,9 @@ pub struct EguiSelect2 {
     /// The function to format a suggestion in the dropdown.
     pub format_suggestion: FormatSuggestionFn,
 
+    /// The function to format errors.
+    pub format_error: FormatErrorFn,
+
     /// The function to validate the input text.
     pub validate_new_item: Option<ValidateNewItemFn>,
 
@@ -260,6 +264,7 @@ impl Default for EguiSelect2 {
                         .min_size(egui::vec2(ui.available_width(), 0.0)),
                 )
             }),
+            format_error: Box::new(|ui, str| ui.colored_label(egui::Color32::RED, str)),
             configuration: Configuration::default(),
             selected_layout: SelectedLayout::default(),
             translations: Translations::default(),
@@ -297,6 +302,7 @@ impl EguiSelect2 {
     /// * `load_suggestions` - Function called to load suggestions when the user types in the input field.
     /// * `hint` - Placeholder text shown when the input field is empty.
     /// * `format_suggestion` - Optional function to customize how suggestions are displayed in the dropdown.
+    /// * `format_error` - Optional function to customize how validationerrors are displayed.
     /// * `validate_new_item` - Optional function to validate custom text entered by the user.
     /// * `translations` - Optional translations for UI text elements like buttons and messages.
     /// * `configuration` - Optional configuration for widget behavior like minimum input length and maximum suggestions.
@@ -310,6 +316,7 @@ impl EguiSelect2 {
         hint: &str,
         translations: Option<Translations>,
         format_suggestion: Option<FormatSuggestionFn>,
+        format_error: Option<FormatErrorFn>,
         validate_new_item: Option<ValidateNewItemFn>,
         configuration: Option<Configuration>,
         selected_layout: Option<SelectedLayout>,
@@ -321,6 +328,9 @@ impl EguiSelect2 {
 
         if let Some(format_suggestion) = format_suggestion {
             this.format_suggestion = format_suggestion;
+        }
+        if let Some(format_error) = format_error {
+            this.format_error = format_error;
         }
 
         this.validate_new_item = validate_new_item;
@@ -515,7 +525,7 @@ impl EguiSelect2 {
 
         // Show validation error, if any.
         if let Some(err) = &self.validation_error {
-            ui.colored_label(egui::Color32::RED, err);
+            (self.format_error)(ui, err);
         }
 
         // Disabled egui controls ignore input, but our debounce and focus logic must
